@@ -1,5 +1,6 @@
 """Audited x86 bridge assembler for one exact 1.2.0.1073 build. No game asset input."""
 import struct
+from interaction import DAVE_PURCHASE_OFFERS
 CODE_VA=0x850000
 DATA_VA=0x851000
 hook=0x4211c0
@@ -7,7 +8,7 @@ stolen=bytes.fromhex('6aff6815e96e00')
 code_va=CODE_VA
 data_va=DATA_VA
 
-def assemble(legacy=False,code_address=CODE_VA,data_address=DATA_VA):
+def assemble(legacy=False,code_address=CODE_VA,data_address=DATA_VA,guarded_dialogue=True,staged_seeds=True):
     code_va,data_va=code_address,data_address
     M=dict(heartbeat=12,board=16,epoch=20,busy=24,paused=28,remaining=32,speed=36,
            completed=40,request=44,ack=48,command=52,result=56,arg0=60,arg1=64,
@@ -191,14 +192,37 @@ def assemble(legacy=False,code_address=CODE_VA,data_address=DATA_VA):
     mark('dialogue')
     e('83be2009000002');j('0f85','app_no_dialogue')
     e('83be74090000ff');j('0f84','app_no_dialogue')
+    if guarded_dialogue:
+        e('83be1c09000000');j('0f85','app_no_dialogue')
+        e('8b8e74090000 3b4f3c');j('0f85','app_stale_dialogue')
     e('8b8668080000 85c0');j('0f84','app_no_dialogue')
+    if guarded_dialogue:
+        e('3b4710');j('0f85','app_no_dialogue')
+        e('80b87c01000000');j('0f85','app_no_dialogue')
+        e('8bd0') # retain Board for checking CutScene ownership
     e('8b8074010000 85c0');j('0f84','app_no_dialogue')
+    if guarded_dialogue:
+        e('3930');j('0f85','app_no_dialogue') # CutScene::mApp
+        e('395004');j('0f85','app_no_dialogue') # CutScene::mBoard
+        for index in DAVE_PURCHASE_OFFERS:
+            e('81f9');u(index);j('0f84','decline_offer_'+str(index))
+        cmpm('arg1',0);j('0f85','app_bad_arg')
     # AdvanceCrazyDaveDialog(CutScene*, false), callee pops both arguments.
     e('60 6a00 50');native(0x448550);e('61')
     e('83be74090000ff');j('0f85','app_ack')
     e('8b8668080000 83b89c5500000f');j('0f84','app_ack')
     movm('paused',0);movm('auto_pause_play',1);j('e9','app_ack')
     mark('app_no_dialogue');movm('result',22);j('e9','app_ack')
+    if guarded_dialogue:
+        mark('app_stale_dialogue');movm('result',24);j('e9','app_ack')
+        for index,line in DAVE_PURCHASE_OFFERS.items():
+            mark('decline_offer_'+str(index))
+            cmpm('arg1',1);j('0f85','app_bad_arg')
+            e('8b8650090000 85c0');j('0f84','app_no_profile')
+            # Same declined-offer counter and native response as 0x4489e2.
+            # No purchase confirmation or currency mutation is invoked.
+            e('ff8038030000 60 68');u(line);native(0x461840);e('61')
+            j('e9','app_ack')
     mark('menu')
     e('8b8e6c080000 85c9');j('0f84','menu_without_title')
     e('80b9b900000000');j('0f84','app_loading')
@@ -240,18 +264,32 @@ def assemble(legacy=False,code_address=CODE_VA,data_address=DATA_VA):
     e('807d6500');j('0f84','app_no_chooser')
     e('83bd500d000001');j('0f84','app_chooser_busy')
     e('83bd380d000000');j('0f85','app_chooser_busy')
+    if staged_seeds:
+        e('83be74090000ff');j('0f85','app_no_chooser')
+        cmpm('arg1',2);j('0f87','app_bad_arg')
+        cmpm('arg1',2);j('0f84','confirm_seeds')
     e('8b473c 83f801');j('0f82','app_bad_arg');e('83f80a');j('0f87','app_bad_arg')
-    e('8b9668080000 8b925c010000 3b4224');j('0f85','app_wrong_deck')
+    e('8b9668080000 8b925c010000')
+    if staged_seeds:
+        cmpm('arg1',1);j('0f85','replace_count')
+        e('03853c0d0000 3b4224');j('0f87','app_wrong_deck');j('e9','validate_seed_batch')
+        mark('replace_count')
+    e('3b4224');j('0f85','app_wrong_deck')
+    if staged_seeds:mark('validate_seed_batch')
     e('33db')
     mark('validate_seed_loop')
     e('60 8b9c9f80000000 83fb2f');j('0f87','invalid_seed_pop')
     j('e8','seed_available');cmpm('reply',0);j('0f84','invalid_seed_pop')
     e('6bcb3c 83bc0de000000003');j('0f84','seed_candidate_ok')
+    if staged_seeds:
+        cmpm('arg1',1);j('0f84','invalid_seed_pop')
     e('83bc0de000000001');j('0f85','invalid_seed_pop')
     mark('seed_candidate_ok')
     e('83fb11');j('0f84','seed_trial_check');e('83fb12');j('0f85','seed_trial_ok')
     mark('seed_trial_check');e('8bc5 8bfb');native(0x49a320);e('84c0');j('0f85','invalid_seed_pop')
     mark('seed_trial_ok');e('61 43 3b5f3c');j('0f82','validate_seed_loop')
+    if staged_seeds:
+        cmpm('arg1',1);j('0f84','begin_add_seeds')
     # Refuse to disturb native fixed cards. Complete every native animation after
     # each removal, since removing one slot may move several later cards.
     e('33db')
@@ -262,11 +300,23 @@ def assemble(legacy=False,code_address=CODE_VA,data_address=DATA_VA):
     mark('remove_seeds');e('6bc33c 8d8405bc000000 83782401');j('0f85','next_remove')
     e('50 8bc5');native(0x49b990);j('e8','finish_seed_animations')
     mark('next_remove');e('43 83fb31');j('0f82','remove_seeds')
+    if staged_seeds:mark('begin_add_seeds')
     e('33db')
     mark('add_seeds');e('8b849f80000000 6bc03c 8d8405bc000000 83782403');j('0f85','app_seed_unavailable')
-    e('50 8bc5');native(0x49bb30);j('e8','finish_seed_animations')
+    e('50 8bc5');native(0x49bb30)
+    if staged_seeds:
+        cmpm('arg1',1);j('0f84','next_add_seed')
+    j('e8','finish_seed_animations')
+    if staged_seeds:mark('next_add_seed')
     e('43 3b5f3c');j('0f82','add_seeds')
+    if staged_seeds:
+        cmpm('arg1',1);j('0f84','app_ack')
     e('8b473c 3b853c0d0000');j('0f85','app_wrong_deck')
+    if staged_seeds:
+        j('e9','start_from_chooser')
+        mark('confirm_seeds')
+        e('8b9668080000 8b925c010000 8b853c0d0000 3b4224');j('0f85','app_wrong_deck')
+        mark('start_from_chooser')
     e('55');native(0x49c820)
     movm('paused',0);movm('remaining',0);movm('speed',1);movm('auto_pause_play',1)
     j('e9','app_ack')
@@ -311,7 +361,7 @@ def assemble(legacy=False,code_address=CODE_VA,data_address=DATA_VA):
     for at,target in fix:
         va=code_va+labels[target] if isinstance(target,str) else target
         struct.pack_into('<i',code,at,va-(code_va+at+4))
-    # Leave the final 512 bytes for the auto-sun stub.
+    # Leave the final 512 bytes for the automatic pickup stub.
     assert len(code)<0xe00
     data=bytearray(512);data[:4]=b'PZCT';struct.pack_into('<II',data,4,2,512)
     struct.pack_into('<I',data,M['speed'],1)

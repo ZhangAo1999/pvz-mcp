@@ -57,6 +57,8 @@ _POOLS = {
     "projectiles": (0xE0, 0x94, 0x90, 0x50),
     "coins": (0xFC, 0xD8, 0xD0, 0x38),
     "mowers": (0x118, 0x48, 0x44, 0x30),
+    # Board::IterateGridItems (0x4286e0) and Board::GetGridItemAt (0x414c10).
+    "graves": (0x134, 0xEC, 0xE8, 0x20),
 }
 _SUN_VALUES = {4: 25, 5: 15, 6: 50}
 _COIN_NAMES = {1: "SILVER_COIN", 2: "GOLD_COIN", 3: "DIAMOND", 4: "SUN", 5: "SMALL_SUN", 6: "LARGE_SUN",7:'FINAL_SEED_PACKET',9:'SHOVEL',15:'ZOMBIE_NOTE',18:'AWARD_MONEY_BAG',20:'AWARD_BAG_DIAMOND'}
@@ -129,6 +131,8 @@ def _enumerate_pool(mem, board_data, kind, epoch):
             raise StateError("{} slot {} has an inconsistent generation handle".format(kind, slot))
         if data[removed_offset]:
             continue
+        if kind == "graves" and _i(data, 8) != 1:
+            continue
         item = {"id": "{}:{}:{:08x}".format(epoch, kind, handle), "handle": handle}
         if kind == "plants":
             type_id = _i(data, 0x24)
@@ -164,6 +168,11 @@ def _enumerate_pool(mem, board_data, kind, epoch):
         elif kind == "mowers":
             item.update(row=_i(data, 0x14) + 1, x=_f(data, 8), y=_f(data, 0xC),
                         state=_i(data, 0x2C), type=_i(data, 0x34))
+        elif kind == "graves":
+            row, col = _i(data, 0x14) + 1, _i(data, 0x10) + 1
+            if not (1 <= row <= 6 and 1 <= col <= 9):
+                raise StateError("Gravestone grid coordinates are outside the lawn")
+            item.update(row=row, col=col, required_plant_type=11, required_plant_name="GRAVE_BUSTER")
         result.append(item)
     if occupied != allocated:
         raise StateError("{} pool changed or has inconsistent occupied count ({} != {})".format(kind, occupied, allocated))
@@ -247,10 +256,10 @@ def snapshot(mem, board, epoch, conveyor=False):
         "coordinates": "Rows, columns and card slots are one-based; pixels are native game coordinates.",
         "consistency": "Caller must freeze simulation or validate a before/after consistency token; this decoder does not pause it.",
         "timing": "Countdowns are native update counts; no conversion to seconds is assumed.",
-        "terrain": "Six native row slots are exposed, including unused rows. playable_rows is the nominal lawn height for normal backgrounds (pool/fog six, others five); tutorials and individual cell rules may restrict planting further. Unknown backgrounds return null. Terrain codes remain raw.",
+        "terrain": "Six native row slots are exposed, including unused rows. playable_rows is the nominal lawn height (pool/fog six, others five). Graves allow Grave Buster (type 11) only, and Grave Buster requires a grave. Other terrain and individual placement restrictions still use native rules.",
         "cards": "ready is the card's native ready flag, not a guarantee of legal planting or sufficient sun. base_cost excludes mode-specific upgrade surcharges.",
         "health": "Body, helmet and shield health remain separate. extra_hp_raw semantics are only partially established.",
-        "omitted": ["grid items/graves", "effects/animations", "full wave schedule", "authoritative win/loss reason", "replay"],
+        "omitted": ["grid items other than graves", "effects/animations", "full wave schedule", "authoritative win/loss reason", "replay"],
         "layout_source": _DEFINITIONS["provenance"]["target_sha256"]}
     if conveyor:
         filter_conveyor_cards(result)

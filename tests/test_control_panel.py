@@ -55,7 +55,8 @@ class PanelTests(unittest.TestCase):
             plants = [dict(type=16,row=3,col=1,hp=300,max_hp=300),
                       dict(type=1,row=3,col=1,hp=200,max_hp=300)]
             zombie = dict(type=2,row=3,x=200.0,hp=270,eating=True)
-            snapshot = dict(terrain={'playable_rows':6},background_type=2,plants=plants,zombies=[zombie])
+            snapshot = dict(terrain={'playable_rows':6},background_type=2,plants=plants,zombies=[zombie],
+                            graves=[dict(row=2,col=5)])
             with patch.object(canvas,'winfo_width',return_value=820),patch.object(canvas,'winfo_height',return_value=320):
                 canvas.show(snapshot)
                 items = canvas.find_withtag('cell-3-1')
@@ -73,6 +74,13 @@ class PanelTests(unittest.TestCase):
                 self.assertIn('正在啃咬',detail.get())
                 canvas.inspect(3,1,plants)
                 self.assertIn('向日葵',detail.get()); self.assertIn('200/300',detail.get())
+                grave=next(i for i in canvas.find_withtag('cell-2-5') if canvas.type(i)=='text')
+                self.assertEqual(canvas.itemcget(grave,'text'),'墓碑')
+                canvas.inspect(2,5,[],True)
+                self.assertIn('墓碑吞噬者',detail.get())
+                canvas.show(dict(snapshot,graves=[]))
+                empty=next(i for i in canvas.find_withtag('cell-2-5') if canvas.type(i)=='text')
+                self.assertEqual(canvas.itemcget(empty,'text'),'·')
                 canvas.show(None)
                 self.assertFalse(canvas.find_withtag('cell-3-1'))
         finally:

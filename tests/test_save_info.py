@@ -8,14 +8,21 @@ class Fixture(pvz.Controller):
     def __init__(self,path,scene=1,native=5):
         self.path=path;self.scene_code=scene;self.native=native;self.session='fixture'
         self.mem=self;self.base=0x10000;self.M={'admin_events':16};self.admin=0;self.writes=[]
+        self.app=0x30000;self.selector=0x40000;self.shown=native;self.dialogs=0;self.commands=[]
     def status(self):return {'scene':{'code':self.scene_code,'board_present':False}}
     def loaded_profile_save(self):return 0x20000,3,self.path,self.path.read_bytes()
-    def i32(self,address):return self.native
+    def i32(self,address):
+        return {0x2004c:self.native,self.app+0x920:self.scene_code,self.selector+0x14c:self.shown}[address]
+    def u32(self,address):
+        return {self.app+0x868:0,self.app+0x870:self.selector,self.selector+0xa4:self.app,
+                self.app+0x35c:self.dialogs}[address]
     def put(self,address,value):
         self.writes.append((address,value))
         if address==0x2004c:self.native=value
         else:self.admin=value
-    def mailbox(self):return {'admin_events':self.admin}
+    def mailbox(self):return {'admin_events':self.admin,'app':self.app}
+    def command(self,command):
+        self.commands.append(command);self.shown=self.native
 
 class SaveTests(unittest.TestCase):
     def setUp(self):
@@ -53,6 +60,19 @@ class SaveTests(unittest.TestCase):
         self.assertFalse(result['changed']);self.assertFalse(result['admin_used'])
         self.assertEqual(result['profile_id'],3);self.assertIsNone(result['backup'])
         self.assertEqual(self.ctl.writes,[]);self.assertFalse((self.root/'backup').exists())
+        self.assertTrue(result['menu_in_sync']);self.assertEqual(self.ctl.commands,[])
+    def test_noop_refreshes_stale_menu_without_rewriting_save(self):
+        self.ctl.shown=7
+        result=self.ctl.set_adventure_progress(self.params(5))
+        self.assertFalse(result['changed'])
+        self.assertTrue(result['menu_in_sync'])
+        self.assertEqual(self.ctl.commands,[10]);self.assertEqual(self.ctl.writes,[])
+    def test_native_dialog_defers_refresh_and_preserves_successful_save(self):
+        self.ctl.dialogs=1
+        result=self.ctl.set_adventure_progress(self.params(4))
+        self.assertTrue(result['changed']);self.assertFalse(result['menu_in_sync'])
+        self.assertEqual(result['menu_refresh_error']['code'],'NATIVE_MENU_OPEN')
+        self.assertEqual(self.ctl.commands,[]);self.assertEqual(struct.unpack_from('<I',self.path.read_bytes(),4)[0],4)
     def test_edit_preserves_other_bytes_and_backs_up(self):
         result=self.ctl.set_adventure_progress(self.params(4))
         self.assertEqual(Path(result['backup']).read_bytes(),self.original)
@@ -60,5 +80,7 @@ class SaveTests(unittest.TestCase):
         self.assertEqual(actual[8:],self.original[8:]);self.assertEqual(struct.unpack_from('<I',actual,4)[0],4)
         self.assertEqual(self.ctl.native,4);self.assertEqual(self.ctl.admin,1)
         self.assertEqual(result['changed_save_byte_offsets'],[4])
+        self.assertTrue(result['menu_in_sync']);self.assertEqual(result['menu_display_level'],4)
+        self.assertEqual(self.ctl.commands,[10])
 
 if __name__=='__main__':unittest.main()

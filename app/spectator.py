@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import ttk
 from tkinter import font as tkfont
 import presentation as ui
+from interaction import preparation_phase
 
 u=C.WinDLL('user32',use_last_error=True);k=C.WinDLL('kernel32',use_last_error=True)
 u.GetAncestor.argtypes=[W.HWND,W.UINT];u.GetAncestor.restype=W.HWND
@@ -133,12 +134,18 @@ class ReadOnlyGame:
         app=self.number(0x755e0c);scene=self.number(app+0x920);board=self.number(app+0x868)
         attached=bool(board and board==mb['board'])
         paused=bool(self.read(board+0x17c,1)[0]) if attached else False
+        phase=None
+        if scene==2 and attached:
+            chooser=self.number(app+0x874)
+            visible=bool(chooser and self.read(chooser+0x65,1)[0])
+            index=struct.unpack('<i',self.read(app+0x974,4))[0]
+            phase=preparation_phase(index,self.number(board+0x559c),visible)
         after=self.read(identity['data_va'],128)
         if struct.unpack_from('<I',after,124)[0]!=mb['app_heartbeat'] or struct.unpack_from('<I',after,116)[0]:return None
         names={0:'title_or_loading',1:'main_menu',2:'level_preparation',3:'playing',4:'zombies_won',5:'award',6:'credits',7:'challenge_menu'}
         logical=struct.unpack('<II',self.read(app+0xc0,8))
         if not (400<=logical[0]<=4096 and 300<=logical[1]<=2160):logical=(800,600)
-        return dict(session_id=identity['session_id'],bridge=mb,logical_size=logical,
+        return dict(session_id=identity['session_id'],bridge=mb,logical_size=logical,interaction=dict(phase=phase),
             scene=dict(code=scene,name=names.get(scene,'unknown'),board_attached=attached,game_pause_flag=paused))
 
 class Overlay:
@@ -184,8 +191,9 @@ class Overlay:
         self.body_font.configure(size=-max(7,round(12*s)))
         self.title_font.configure(size=-max(8,round(12*s)))
         inner=round((self.TEXT_WIDTH-12)*s)
-        texts=([('打算：'+view['plan'],'#fff4c9'),('操作：'+view['action'],'#ffffff')]
-            if view.get('plan') is not None else [])
+        texts=[]
+        if view.get('plan'):texts.append(('打算：'+view['plan'],'#fff4c9'))
+        if view.get('action'):texts.append(('操作：'+view['action'],'#ffffff'))
         captions=[(ui.caption_lines(text,self.body_font.measure,inner),color) for text,color in texts]
         line_height=self.body_font.metrics('linespace')
         pixel_height=sum(len(lines)*line_height for lines,_ in captions)+round((8+3*(len(captions)-1))*s)

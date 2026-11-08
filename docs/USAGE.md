@@ -25,7 +25,7 @@
 
 1. `interaction.phase == "dialogue"`：读取 `dialogue.text`，调用 `pvz_continue_dialogue`，传入当前 `expected_message_index` 和 `expected_board_epoch`。一次只推进一句。`raw_text` 保留游戏动画标签，`text` 已去除标签。当前只验证并开放冒险 1-5 的对话控制，商店购买等对话不支持。
 2. `interaction.phase == "shovel_tutorial"`：从 `plants` 取植物的 `id`、`row`、`col`，调用 `pvz_shovel`，同时传入 `expected_board_epoch`。每次读取新状态再挖下一株。接口会原生选择铲子、播放音效、挖除和推进教学；多层植物格暂不支持。
-3. `interaction.phase == "intro"`：无需输入，等待短暂动画后查询 `pvz_status`。关键输入点会等待操作，界面动画仍持续刷新；战斗开始会自动暂停。
+3. `interaction.phase == "intro"`：等待短暂动画后查询 `pvz_status`。如果 `guidance.phase` 为 `native_pause`，先在游戏窗口恢复。关键输入点会等待操作，界面动画仍持续刷新；战斗开始会自动暂停。
 4. 战斗中 `seed_bank.kind == "conveyor"`：从 `cards` 选择 `occupied == true` 的卡片，用现有 `pvz_place_plant` 放置。必须附上当前 `cards_revision`，参数名是 `expected_cards_revision`。空槽名为 `EMPTY`，不能使用；`ready` 只是原生标记，最终合法性仍由 `pvz_can_place` / 原生放置检查。
 
 传送带示例（序号、校验值均需替换为当前快照的真实值）：
@@ -50,7 +50,7 @@
 
 临时选关与永久修改存档不同。退出临时重玩时会保留原有进度；重玩期间应通过工具正常返回菜单，避免直接结束进程。
 
-根据返回的阶段继续操作。需要选卡时，读取可用植物和卡组数量，再调用 `pvz_select_seeds`。植物类型 ID 不能重复，卡组数量必须满足游戏要求；模仿者暂不支持。部分早期关卡使用固定卡组，无需选卡。
+根据返回的阶段继续操作。需要选卡时，读取可用植物和卡组数量。默认的 `pvz_select_seeds` 接收完整卡组并开战。录制时，可以先用 `pvz_set_commentary` 的 `plan` 说明理由，再用 `pvz_select_seeds` 的 `operation: "append"` 加入一张或几张卡。等卡片飞入卡槽后继续下一批，卡槽装满后用 `operation: "confirm"` 开战，此时省略 `seeds`。选卡说明只在选卡界面显示。植物类型 ID 不能重复，模仿者暂不支持。部分早期关卡使用固定卡组，无需选卡。
 
 ## 获取状态和操作植物
 
@@ -118,7 +118,7 @@
 
 ## 拾取和领奖
 
-`pvz_collect` 使用最新快照 `coins` 数组中的物品 ID，并附带当前棋盘身份。支持已有普通阳光、钱币和冒险 1-4 的铲子，不生成新物品。
+`pvz_collect` 使用最新快照 `coins` 数组中的物品 ID，并附带当前棋盘身份。支持拾取阳光、钱币、最终植物卡、铲子、来信、奖励钱袋和钻石袋。阳光和普通钱币默认由游戏自动拾取，关卡奖励需单独领取。
 
 领取 1-4 铲子后，一次调用：
 

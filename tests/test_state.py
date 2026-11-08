@@ -121,6 +121,24 @@ class Fixture:
 
 
 class StateTests(unittest.TestCase):
+    def test_graves_include_live_coordinates_and_native_plant_exception(self):
+        f=Fixture()
+        block=bytearray(3*0xEC)
+        f.mem.blocks[0x500000]=block
+        for offset,value in ((0,0x500000),(4,3),(8,3),(0x10,3)):
+            put(f.b,0x134+offset,value)
+        for slot,kind in enumerate((1,2,1)):
+            offset=slot*0xEC
+            put(block,offset+0xE8,0x120000+slot)
+            put(block,offset+8,kind)
+            put(block,offset+0x10,6)
+            put(block,offset+0x14,1)
+        block[2*0xEC+0x20]=1
+        result=f.decode()
+        self.assertEqual(result['graves'],[dict(id='board-7:graves:00120000',handle=0x120000,
+                                               row=2,col=7,required_plant_type=11,required_plant_name='GRAVE_BUSTER')])
+        block[0x20]=1
+        self.assertEqual(f.decode()['graves'],[])
     def test_current_objects_coordinates_and_armor_are_separate(self):
         result = Fixture().decode()
         self.assertEqual(result['counts']['plants'], 1)

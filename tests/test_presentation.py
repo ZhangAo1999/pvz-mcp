@@ -15,6 +15,29 @@ def status(phase='decision',tick=100,remaining=0,speed=2):
                     total_updates=tick,heartbeat=tick))
 
 class PresentationTests(unittest.TestCase):
+    def test_seed_caption_only_displays_during_seed_selection(self):
+        with Artifacts(dir=r'D:\Temp\Codex\PvZ-Toolset') as folder,patch.object(ui,'RUNTIME',Path(folder)):
+            clock=ui.HudClock();s=status()
+            s['scene'].update(code=2,name='level_preparation',choosing_seeds=True)
+            s['interaction']=dict(phase='seed_selection')
+            s['presentation']=ui.progress(s)
+            ui.set_commentary(dict(plan='向日葵产阳光，小喷菇守开局。'),s)
+            view=clock.update(s)
+            self.assertEqual(view['phase'],'seed_selection')
+            self.assertEqual(view['plan'],'向日葵产阳光，小喷菇守开局。')
+            self.assertIsNone(view['action'])
+            self.assertIsNone(clock.update(status())['plan'])
+            s['interaction']=dict(phase='dialogue')
+            self.assertIsNone(clock.update(s)['plan'])
+    def test_scene_reset_clears_previous_action_and_plan_files(self):
+        with Artifacts(dir=r'D:\Temp\Codex\PvZ-Toolset') as folder,patch.object(ui,'RUNTIME',Path(folder)):
+            s=status()
+            ui.set_commentary(dict(plan='上一局'),s)
+            ui.annotate('start_game',dict(started=True),s['session_id'])
+            self.assertTrue(ui.read_json(ui.RUNTIME/'action.json'))
+            ui.clear_scene()
+            self.assertEqual(ui.read_json(ui.RUNTIME/'action.json'),{})
+            self.assertEqual(ui.read_json(ui.RUNTIME/'commentary.json'),{})
     def test_atomic_write_retries_a_temporary_windows_reader_lock(self):
         with Artifacts(dir=r'D:\Temp\Codex\PvZ-Toolset') as folder:
             target=Path(folder)/'commentary.json';target.write_text('{"old":true}',encoding='utf-8')

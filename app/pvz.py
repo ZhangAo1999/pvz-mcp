@@ -146,11 +146,17 @@ class Controller:
                 record=attach(self);self.manifest=record['manifest'];self.base=self.manifest['data_va'];self.M=self.manifest['mailbox']
             from bridge_asm import assemble
             from collect_extension import verify
-            for legacy in (False,True):
-                code=assemble(legacy=legacy,code_address=self.manifest['code_va'],data_address=self.base)[0]
-                try:verify(self,code,self.mem.read(self.manifest['code_va'],len(code)))
+            live_manifest=self.manifest
+            for guarded,legacy,staged_seeds in ((True,False,True),(True,False,False),(False,False,False),(False,True,False)):
+                address=live_manifest['code_va']
+                code,_,layout,_=assemble(legacy=legacy,code_address=address,data_address=self.base,guarded_dialogue=guarded,staged_seeds=staged_seeds)
+                self.manifest=dict(live_manifest,**layout)
+                actual=self.mem.read(address,len(code))
+                entry=layout['labels']['dialogue']-address
+                if actual[entry:entry+48]!=code[entry:entry+48]:continue
+                try:verify(self,code,actual)
                 except ValueError:continue
-                self.bridge_code=code;self.paused_menu_ui=not legacy;break
+                self.bridge_code=code;self.paused_menu_ui=not legacy;self.guarded_dialogue=guarded;self.staged_seeds=staged_seeds;break
             else:fail('BRIDGE_MISMATCH','Unrecognized live bridge code; no patch was attempted')
             if allow_attach and os.path.normcase(self.path)!=self.configured_game:
                 # Remember the launch path, never a process-specific allocation.
@@ -192,9 +198,10 @@ class Controller:
         # Publish complete arguments before the final aligned 32-bit request word.
         for name,val in [('command',cmd),('arg0',arg0),('arg1',arg1),('arg2',arg2),('expected_epoch',epoch)]:self.mem.put(self.base+self.M[name],val)
         self.mem.put(self.base+self.M['request'],seq)
-        mb=self.wait(lambda m:m['ack']==seq and m['busy']==0 and not m.get('app_busy',0))
+        mb=self.wait(lambda m:m['ack']==seq and m['busy']==0 and not m.get('app_busy',0),timeout=20 if cmd==11 else 8)
         errors={1:'UNKNOWN_COMMAND',2:'STALE_BOARD_EPOCH',3:'PAUSE_REQUIRED',4:'NOT_PLAYING',5:'INVALID_ARGUMENT',6:'ILLEGAL_GRID',7:'CARD_UNAVAILABLE',8:'UNSUPPORTED_MODE',9:'CURSOR_BUSY',10:'CARD_SELECTION_FAILED',11:'LOADING',12:'MENU_REQUIRED',13:'NO_PROFILE',14:'NOT_CHOOSING_SEEDS',15:'CHOOSER_BUSY',16:'WRONG_DECK_SIZE',17:'FIXED_SEEDS',18:'SEED_UNAVAILABLE',20:'STALE_ENTITY',21:'UNSUPPORTED_PICKUP',22:'NO_DIALOGUE'}
         if mb['result']==23:fail('NATIVE_MENU_OPEN','Close the native settings/dialog first, then run the game again')
+        if mb['result']==24:fail('STALE_DIALOGUE','The dialogue changed; read fresh state')
         if mb['result']:fail(errors.get(mb['result'],'NATIVE_ERROR'),'Game rejected the command',{'native_result':mb['result'],'native_reply':mb['reply'],'board_epoch':mb['epoch'],'request':seq})
         return mb
     def pause(self):return self.command(1)
@@ -206,17 +213,18 @@ class Controller:
                 if ex.code not in ['NO_BOARD','BOARD_CHANGED']:raise
                 current=self.status()
                 value=dict(board=None,board_epoch=None,session_id=self.session,scene=current['scene'],status=current,award=current.get('award'))
-                value['guidance']=guidance.hints(value);return value
+                value['guidance']=current['guidance'];return value
             if start['request']!=start['ack']:
                 fail('PENDING_COMMAND','A command is queued; its outcome must be acknowledged before returning state',{'mailbox':start})
             if self.mem.i32(start['app']+0x920)==2:
-                current=self.status();chooser=self.mem.u32(start['app']+0x874)
-                ctx=interaction.read(self.mem,start['app'],b)
-                if not ctx['input_required']:
-                    value=dict(board_epoch=start['epoch'],session_id=self.session,scene=2,level=self.mem.i32(b+0x5568),
-                        seed_selection=self.seed_choices() if chooser and self.mem.read(chooser+0x65,1)[0] else None,
-                        interaction=ctx,status=current,preparation_running=True)
-                    value['guidance']=guidance.hints(value);return value
+                current=self.status(include_seed_selection=True)
+                if current['scene']['code']!=2 or current['scene'].get('board_epoch')!=start['epoch']:continue
+                ctx=current['interaction']
+                if ctx['phase'] in ('intro','seed_selection') or ctx.get('native_paused'):
+                    value=dict(board_epoch=start['epoch'],session_id=self.session,scene=2,level=current['scene']['level'],
+                        seed_selection=current.get('seed_selection'),interaction=ctx,status=current,
+                        preparation_running=ctx['intro_ui_running'] and ctx['phase']=='intro',guidance=current['guidance'])
+                    return value
             if start.get('app_busy',0):time.sleep(.001);continue
             if start['paused']!=1 or start['remaining'] or start['busy']:self.pause();b,start=self.board()
             if start.get('app_busy',0):continue
@@ -232,8 +240,6 @@ class Controller:
                     controller={key:end[key] for key in ['paused','remaining','speed','completed','advanced','stop','admin_events']},
                     consistency=('combat paused; intro UI runs at native 1x; unchanged App update heartbeat; command lock held' if result['scene']==2 else 'paused Board::Update; unchanged App update heartbeat; command lock held'),
                     coordinate_system='rows, columns and card slots are 1-based')
-                app=start['app'];chooser=self.mem.u32(app+0x874)
-                if chooser and self.mem.read(chooser+0x65,1)[0]:result['seed_selection']=self.seed_choices()
                 result['interaction']=ctx;result['dialogue']=ctx['dialogue']
                 result['rewards']=[r for r in (rewards.lawn_reward(c,result['level'],result['mode']) for c in result['coins']) if r]
                 result['intro_ui_running']=result['scene']==2 and not result['game_pause_flag']
@@ -270,15 +276,16 @@ class Controller:
                 if isinstance(ex,PvZError) and ex.code not in ('READ_FAILED','NO_BOARD','BOARD_CHANGED'):raise
                 current=self.status()
                 if not current.get('scene',{}).get('board_present'):
-                    return dict(board=None,session_id=self.session,status=current,read_only=True)
+                    return dict(board=None,session_id=self.session,status=current,read_only=True,guidance=current['guidance'])
                 time.sleep(.001);continue
             if present==b and all(start.get(key,0)==end.get(key,0) for key in keys):
                 result.update(session_id=self.session,board_epoch=start['epoch'],read_only=True,
                     consistency='unchanged Board and App heartbeat; no pause or game write',
                     interaction=ctx,coordinate_system='rows and columns are 1-based; x/y are native pixels')
+                result['guidance']=guidance.hints(result)
                 return result
         fail('UNSTABLE_SNAPSHOT','Game changed during read-only observation; retry without pausing')
-    def status(self):
+    def status(self,include_seed_selection=False):
         last=None
         for _ in range(12):
             before=self.mailbox()
@@ -289,9 +296,19 @@ class Controller:
                 raise
             after=self.mailbox()
             if not after.get('app_busy',0) and after.get('app_heartbeat')==before.get('app_heartbeat'):
+                if after.get('request')!=after.get('ack'):
+                    last['pending_command']=dict(command=after['command'],request=after['request'],ack=after['ack'])
+                elif include_seed_selection and last['interaction'].get('phase')=='seed_selection' and not last['interaction'].get('native_paused'):
+                    try:choices=self.seed_choices()
+                    except PvZError as ex:
+                        if ex.code=='BOARD_CHANGED':continue
+                        raise
+                    latest=self.mailbox()
+                    if choices is None or (latest['board'],latest['epoch'])!=(after['board'],after['epoch']):continue
+                    last['seed_selection']=choices
                 last['status_consistency']='unchanged App update heartbeat'
                 last['presentation']=spectator.progress(last)
-                last['guidance']=guidance.hints(dict(scene=last['scene'],interaction=last.get('interaction',{})))
+                last['guidance']=guidance.hints(last)
                 return last
         fail('UNSTABLE_STATUS','App changed while reading status; request again')
     def _status_unchecked(self):
@@ -374,6 +391,7 @@ class Controller:
         status=self.status()
         if status['scene']['code']==1:
             selection.finish_if_left(self)
+            spectator.optional('clear_scene',spectator.clear_scene)
             return self.status()
         if not status['scene'].get('loading_complete') or (status['scene']['screens'].get('title') and not status['scene'].get('title_ready')):
             fail('LOADING','Resources are still loading; check status again')
@@ -381,6 +399,7 @@ class Controller:
             if status['scene']['board_attached']:self.pause()
             selection.restore(self)
         self.command(10)
+        spectator.optional('clear_scene',spectator.clear_scene)
         return self.status()
     def start_level(self,params):
         mode=self.mode_id(params)
@@ -402,18 +421,19 @@ class Controller:
             before=self.status()
         if mode==0 and level:selection.begin(self,level)
         self.command(11,mode,level)
+        spectator.optional('clear_scene',spectator.clear_scene)
         end=time.monotonic()+15
         while time.monotonic()<end:
             current=self.status()
-            if current['scene']['code']==3 or current['scene'].get('choosing_seeds') or current.get('interaction',{}).get('input_required'):break
+            if current['scene']['code']==3 or current['interaction'].get('input_required') or current['interaction'].get('native_paused'):break
             time.sleep(.02)
         current=self.status()
         state=self.state() if current['scene']['board_attached'] else None
-        current=self.status()
+        current=(state or {}).get('status') or self.status(include_seed_selection=True)
         return dict(started=True,mode_id=mode,requested_level=level or None,
             level_source='explicit_selection' if level else 'profile_progress' if mode==0 else 'native_mode',
             profile_level_before=before['scene'].get('profile_adventure_level'),
-            phase='choosing_seeds' if current['scene'].get('choosing_seeds') else current['scene']['name'],status=current,state=state)
+            phase='choosing_seeds' if current['interaction'].get('phase')=='seed_selection' else current['scene']['name'],status=current,state=state)
     def seed_choices(self):
         from state import definitions
         self.command(13)
@@ -422,7 +442,7 @@ class Controller:
             before=self.mailbox()
             if before.get('app_busy',0):time.sleep(.001);continue
             app=before['app'];chooser=self.mem.u32(app+0x874)
-            if not chooser or not self.mem.read(chooser+0x65,1)[0]:return None
+            if self.mem.i32(app+0x920)!=2 or not chooser or not self.mem.read(chooser+0x65,1)[0]:return None
             if not self.mem.u32(app+0x950):fail('NO_PROFILE','Seed selection needs a loaded profile')
             raw=self.mem.read(chooser,0xd54);b=self.mem.u32(app+0x868)
             if struct.unpack_from('<I',raw,0xd2c)[0]!=b:fail('BOARD_CHANGED','Seed chooser no longer belongs to this board')
@@ -436,38 +456,57 @@ class Controller:
                 choices.append(dict(type=type_id,name=names.get(type_id),unlocked=unlocked,state=state,
                     selected=state==1,slot=slot+1 if state==1 else None,fixed=bool(raw[off+0x38]),
                     candidate=state==3))
+            supported_mode=self.mem.i32(app+0x91c) in [0,16]
             after=self.mailbox()
             if after.get('app_busy',0) or after.get('app_heartbeat')!=before.get('app_heartbeat'):continue
             selected=sorted((s for s in choices if s['selected']),key=lambda s:s['slot'])
             available=[s for s in choices if s['unlocked'] and s['state'] in [1,3]]
             return dict(required_count=required,selected=selected,available_seeds=available,
                 flight_count=struct.unpack_from('<i',raw,0xd38)[0],selected_count=struct.unpack_from('<i',raw,0xd3c)[0],
-                view_lawn=struct.unpack_from('<i',raw,0xd50)[0],supported_mode=self.mem.i32(app+0x91c) in [0,16],
+                view_lawn=struct.unpack_from('<i',raw,0xd50)[0],supported_mode=supported_mode,
+                staged_selection_supported=getattr(self,'staged_seeds',False),
                 notes=['Native unlock and trial conditions are checked again when applying a deck.','Imitator and replacement of fixed decks are not supported.'])
         fail('UNSTABLE_CHOOSER','Seed chooser changed during read; request fresh state')
     def select_seeds(self,params):
         b,mb=self.board();epoch=self.check_epoch(params,mb,True)
+        operation=params.get('operation','replace_and_start')
         seeds=params.get('seeds')
-        if not isinstance(seeds,list) or not 1<=len(seeds)<=10 or any(type(s) is not int or not 0<=s<=47 for s in seeds) or len(set(seeds))!=len(seeds):
+        if operation not in ('replace_and_start','append','confirm'):fail('INVALID_ARGUMENT','Unknown seed selection operation')
+        if operation!='replace_and_start' and not getattr(self,'staged_seeds',False):
+            fail('SEED_BRIDGE_RESTART_REQUIRED','Reopen the game to enable staged seed selection')
+        if operation=='confirm':
+            if 'seeds' in params:fail('INVALID_ARGUMENT','Confirm uses the cards already in the tray')
+            seeds=[]
+        elif not isinstance(seeds,list) or not 1<=len(seeds)<=10 or any(type(s) is not int or not 0<=s<=47 for s in seeds) or len(set(seeds))!=len(seeds):
             fail('INVALID_ARGUMENT','seeds must contain 1..10 unique integer types from 0..47')
-        self.pause();before=self.seed_choices()
+        # The chooser runs on the App thread and may temporarily stop Board::Update.
+        # Native selection already arms automatic pause on the first combat tick.
+        before=self.seed_choices()
         if before is None:fail('NOT_CHOOSING_SEEDS','No visible seed chooser')
+        if before['flight_count'] or before['view_lawn']==1:fail('CHOOSER_BUSY','Wait for card movement or lawn view to end',before)
         if not before['supported_mode']:fail('UNSUPPORTED_MODE','Deck selection is verified for adventure and Zombotany')
-        if len(seeds)!=before['required_count']:fail('WRONG_DECK_SIZE','Choose exactly the required number of seeds',before)
-        available={s['type'] for s in before['available_seeds']}
+        selected=[s['type'] for s in before['selected']]
+        deck=seeds if operation=='replace_and_start' else selected+seeds
+        required=before['required_count']
+        if len(deck)>required or (operation!='append' and len(deck)!=required):
+            fail('WRONG_DECK_SIZE','The deck must fit the tray and be full before starting',before)
+        available={s['type'] for s in before['available_seeds'] if operation!='append' or s['candidate']}
         if not set(seeds)<=available:fail('SEED_UNAVAILABLE','Some requested seeds are locked or disabled',{'requested':seeds,'choices':before})
-        if any(s['fixed'] for s in before['selected']):fail('FIXED_SEEDS','This deck contains fixed native cards; replacing it is not supported',before)
-        self.mem.write(self.base+128,struct.pack('<'+'I'*len(seeds),*seeds))
-        self.command(12,len(seeds),epoch=epoch)
+        if operation=='replace_and_start' and any(s['fixed'] for s in before['selected']):
+            fail('FIXED_SEEDS','This deck contains fixed native cards; replacing it is not supported',before)
+        if seeds:self.mem.write(self.base+128,struct.pack('<'+'I'*len(seeds),*seeds))
+        if operation=='replace_and_start':self.command(12,len(seeds),epoch=epoch)
+        else:self.command(12,len(seeds),1 if operation=='append' else 2,epoch=epoch)
+        if operation=='append':return dict(appended_seeds=seeds,state=self.state())
         deadline=time.monotonic()+15
         while time.monotonic()<deadline:
             current=self.status()
             if current['scene']['code']!=2:break
             time.sleep(.02)
         warnings=[]
-        if 1 not in seeds and 9 not in seeds:warnings.append('No sunflower or sun-shroom selected')
+        if 1 not in deck and 9 not in deck:warnings.append('No sunflower or sun-shroom selected')
         final=self.state()
-        return dict(selected_seeds=seeds,warnings=warnings,status=self.status(),state=final)
+        return dict(selected_seeds=deck,warnings=warnings,status=self.status(),state=final)
     def check_epoch(self,params,mb,required=False):
         epoch=integer(params,'expected_board_epoch',1,0xffffffff) if required or 'expected_board_epoch' in params else mb['epoch']
         if epoch!=mb['epoch']:fail('STALE_BOARD_EPOCH','Read state again before acting',{'expected':epoch,'actual':mb['epoch']})
@@ -513,6 +552,32 @@ class Controller:
             can_edit_progress=editable,active_replay=replay,
             editable_fields=['adventure_level'],backup_directory=str(DATA/'backup'),
             scene=status['scene'])
+    def sync_adventure_menu(self,level):
+        """Refresh the native selector's cached progress after the save commits."""
+        def displayed_level(app):
+            if self.mem.i32(app+0x920)!=1 or self.mem.u32(app+0x868):
+                fail('MAIN_MENU_REQUIRED','The game left the main menu before refreshing it')
+            selector=self.mem.u32(app+0x870)
+            if not selector or self.mem.u32(selector+0xa4)!=app:
+                fail('MENU_UNAVAILABLE','The native game selector is unavailable')
+            # GameSelector::SyncProfile (0x455420) caches PlayerInfo.level here.
+            return self.mem.i32(selector+0x14c)
+        displayed=None
+        try:
+            app=self.mailbox()['app']
+            displayed=displayed_level(app)
+            if displayed!=level:
+                if self.mem.u32(app+0x35c):
+                    fail('NATIVE_MENU_OPEN','Close the native dialog and repeat the progress request to refresh the menu')
+                self.command(10)  # Rebuild via LawnApp::ShowGameSelector on the App thread.
+                displayed=displayed_level(app)
+            if displayed!=level:
+                fail('MENU_REFRESH_MISMATCH','The native game selector still shows the previous level')
+        except PvZError as ex:
+            # A presentation failure cannot undo or misreport a committed save.
+            return dict(menu_in_sync=False,menu_display_level=displayed,
+                        menu_refresh_error=dict(code=ex.code,message=str(ex)))
+        return dict(menu_in_sync=True,menu_display_level=displayed)
     def set_adventure_progress(self,params):
         level=integer(params,'level',1,50)
         expected=integer(params,'expected_current_level',1,50)
@@ -529,7 +594,8 @@ class Controller:
             fail('PROGRESS_CHANGED','Memory and saved progress must match the expected current level',
                 {'native_level':native_level,'saved_level':saved_level})
         if level==expected:return dict(changed=False,admin_used=False,level=level,profile_id=profile_id,
-            backup=None,save_sha256=digest,changed_save_byte_offsets=[],status=status)
+            backup=None,save_sha256=digest,changed_save_byte_offsets=[],
+            **self.sync_adventure_menu(level),status=self.status())
         backup=DATA/'backup'/('progress-'+time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8])
         backup.mkdir(parents=True,exist_ok=False)
         (backup/path.name).write_bytes(data)
@@ -553,11 +619,66 @@ class Controller:
         spectator.write_json(backup/'receipt.json',receipt)
         return dict(changed=True,admin_used=True,level=level,profile_id=profile_id,backup=str(backup/path.name),
             save_sha256=receipt['after_sha256'],changed_save_byte_offsets=[i for i,(a,b) in enumerate(zip(data,actual))if a!=b],
-            status=self.status())
-    def dispatch(self,method,params):
+            **self.sync_adventure_menu(level),status=self.status())
+    def play_turn(self,params):
+        """Apply only the submitted actions, then return the next decision snapshot."""
+        duration=integer(params,'duration_ms',10,30000)
+        if duration%10:fail('INVALID_ARGUMENT','duration_ms must be a multiple of 10')
+        speed=integer(params,'speed',1,32,spectator.settings()['speed'])
+        if params.get('expected_session_id')!=self.session:
+            fail('STALE_SESSION','Use the session_id from the current board snapshot')
+        caption=None
+        if 'commentary' in params:
+            try:
+                caption=params['commentary']
+                if not isinstance(caption,dict) or caption.keys()-{'plan','action'}:raise ValueError('Invalid commentary')
+                caption=spectator.commentary_text(caption)
+            except ValueError as ex:fail('INVALID_ARGUMENT',str(ex))
+        actions=params.get('actions',[])
+        if not isinstance(actions,list) or len(actions)>8:fail('INVALID_ARGUMENT','Provide at most eight actions')
+        allowed={'place_plant':{'card_slot','row','col'},'shovel':{'plant_id','row','col'},'collect':{'coin_id'}}
+        for action in actions:
+            if not isinstance(action,dict) or not isinstance(action.get('type'),str):
+                fail('INVALID_ARGUMENT','Each action needs a type')
+            fields=allowed.get(action['type'])
+            if fields is None or action.keys()-{'type'}!=fields:
+                fail('INVALID_ARGUMENT','Unexpected fields for turn action '+action['type'])
+            if 'row' in fields:
+                integer(action,'row',1,6);integer(action,'col',1,9)
+            if 'card_slot' in fields:integer(action,'card_slot',1,10)
+            for key in fields & {'coin_id','plant_id'}:
+                if not isinstance(action[key],str) or not 1<=len(action[key])<=96:
+                    fail('INVALID_ARGUMENT',key+' must have 1..96 characters')
+        _,mb=self.board();epoch=self.check_epoch(params,mb,True)
+        current=self.state()
+        if current.get('board_epoch')!=epoch:fail('STALE_BOARD_EPOCH','Board changed; read fresh state')
+        if current.get('scene')!=3:fail('NOT_PLAYING','Start combat before submitting a turn',{'guidance':current.get('guidance')})
+        revision=params.get('expected_cards_revision')
+        if current.get('seed_bank',{}).get('kind')=='conveyor':
+            placements=sum(action['type']=='place_plant' for action in actions)
+            if placements>1:fail('CONVEYOR_MULTIPLE_PLACEMENTS','Submit at most one conveyor planting per turn; slots shift after use')
+            if placements and revision!=current.get('cards_revision'):
+                fail('STALE_CARDS','Use cards_revision from the current conveyor snapshot')
+        results=[]
+        for action in actions:
+            method=action['type']
+            arguments={key:value for key,value in action.items() if key!='type'}
+            arguments.update(expected_board_epoch=epoch,expected_cards_revision=revision)
+            try:result=self.dispatch(method,arguments,placement_state=current)
+            except PvZError as ex:
+                if ex.code in ('TIMEOUT','WRITE_FAILED','READ_FAILED','PENDING_COMMAND'):raise
+                results.append(dict(action=action,error=dict(code=ex.code,message=str(ex),details=ex.details)))
+                return dict(actions=results,stop_reason='action_failed',advanced_updates=0,state=self.state())
+            current=result['state']
+            results.append(dict(action=action,**{key:value for key,value in result.items() if key!='state'}))
+        note=spectator.set_commentary(caption,self.status()) if caption is not None else None
+        advance=self.dispatch('advance',dict(expected_board_epoch=epoch,duration_ms=duration,speed=speed))
+        return dict(actions=results,commentary=note,**advance)
+
+    def dispatch(self,method,params,placement_state=None):
         if method=='help':return guidance.help_info()
-        if method=='status':return self.status()
-        if method=='attach':return dict(attached=True,status=self.status())
+        if method=='status':return self.status(include_seed_selection=True)
+        if method=='attach':return dict(attached=True,status=self.status(include_seed_selection=True))
         if method=='get_save_info':return self.get_save_info()
         if method=='read_letter':
             current=self.state()
@@ -575,23 +696,32 @@ class Controller:
             try:note=spectator.set_commentary(params,status)
             except ValueError as ex:fail('INVALID_ARGUMENT',str(ex))
             return dict(commentary=note,status=status,gameplay_changed=False)
+        if method=='play_turn':return self.play_turn(params)
         if method=='return_to_menu':return self.enter_menu()
         if method=='start_game':return self.start_level(params)
         if method=='select_seeds':return self.select_seeds(params)
         if method=='get_state':return self.state()
         if method=='observe':return self.observe()
         if method=='pause':
-            if self.status()['scene']['board_attached']:self.pause()
+            if self.status()['scene']['code']==3:self.pause()
             return self.state()
         b,mb=self.board();epoch=self.check_epoch(params,mb,method in ['can_place','place_plant','admin_set_sun','collect','continue_dialogue','shovel'])
         if method=='continue_dialogue':
-            current=self.state();ctx=current.get('interaction',{})
+            current=self.status();ctx=current.get('interaction',{})
+            if ctx.get('native_paused'):fail('NATIVE_MENU_OPEN','Resume the native game before continuing dialogue',{'guidance':current['guidance']})
             if ctx.get('phase')!='dialogue':fail('NO_DIALOGUE','Read state and follow guidance; no Dave dialogue is active')
-            if current.get('mode')!=0 or current.get('level')!=5:
-                fail('UNSUPPORTED_DIALOGUE','This adapter has verified dialogue control only in adventure 1-5; purchases and other scripted dialogs need separate support')
+            dialogue=ctx['dialogue'];kind=dialogue.get('kind')
+            if kind not in ('adventure_intro','purchase_offer'):
+                fail('UNSUPPORTED_DIALOGUE','This tool supports adventure cutscene dialogue',{'dialogue':dialogue})
             expected=integer(params,'expected_message_index',0,10000)
-            if expected!=ctx['dialogue']['message_index']:fail('STALE_DIALOGUE','The dialogue changed; read fresh state')
-            self.command(15,expected,epoch=epoch)
+            if expected!=dialogue['message_index']:fail('STALE_DIALOGUE','The dialogue changed; read fresh state')
+            if not getattr(self,'guarded_dialogue',True) and (kind=='purchase_offer' or current['scene'].get('level') not in (5,11)):
+                fail('DIALOGUE_BRIDGE_RESTART_REQUIRED','Reopen the game to load the current dialogue bridge')
+            choice=params.get('choice')
+            if kind=='purchase_offer':
+                if choice!='decline':fail('DIALOGUE_CHOICE_REQUIRED','Explicitly choose decline to refuse the offer',{'dialogue':dialogue})
+            elif choice is not None:fail('INVALID_ARGUMENT','choice is only supported on a purchase offer')
+            self.command(15,expected,int(choice=='decline'),epoch=epoch)
             return dict(continued=True,previous_message_index=expected,state=self.state())
         if method=='shovel':
             current=self.state();ctx=current.get('interaction',{})
@@ -617,9 +747,11 @@ class Controller:
             after=self.state()
             return dict(collected=True,coin_id=coin_id,pickup_type=coin['type'],sun_before=current['sun'],state=after)
         if method=='resume':
+            if self.mem.i32(mb['app']+0x920)!=3:fail('NOT_PLAYING','Begin combat before resuming simulation')
             self.command(2,0,integer(params,'speed',1,32,spectator.settings()['speed']),epoch=epoch)
             return {'running':True,'speed':self.mailbox()['speed'],'board_epoch':epoch}
         if method=='advance':
+            if self.mem.i32(mb['app']+0x920)!=3:fail('NOT_PLAYING','Begin combat before advancing simulation')
             try:ticks,game_ms=spectator.advance_request(params)
             except ValueError as ex:fail('INVALID_ARGUMENT',str(ex))
             speed=integer(params,'speed',1,32,spectator.settings()['speed'])
@@ -671,7 +803,9 @@ class Controller:
             actual_updates=(done['total_updates']-start['total_updates'])&0xffffffff
             return dict(requested_updates=ticks,requested_game_ms=game_ms,advanced_updates=actual_updates,board_update_delta=delta,stop_reason=reason,state=final,status=self.status() if final is None else None)
         if method in ['can_place','place_plant']:
-            self.pause();b,now=self.board();self.check_epoch(params,now,True);current=self.state()
+            if placement_state is None:self.pause()
+            b,now=self.board();self.check_epoch(params,now,True)
+            current=self.state() if placement_state is None else placement_state
             if current.get('scene')!=3:fail('NOT_PLAYING','Follow current guidance before planting',{'guidance':current.get('guidance')})
             if current['mode'] not in [0,16]:fail('UNSUPPORTED_MODE','Normal planting supports adventure and Zombotany')
             conveyor=current.get('seed_bank',{}).get('kind')=='conveyor'

@@ -11,7 +11,7 @@ import json
 import struct
 import time
 from bridge_asm import assemble
-from runtime_bridge import inspect_game,sun_stub
+from runtime_bridge import inspect_game,pickup_stub
 from paths import DATA
 
 class THREADENTRY32(C.Structure):
@@ -130,7 +130,7 @@ def attach(ctl):
             for target,old,_ in hooks:
                 if ctl.mem.read(target,len(old))!=old:raise ValueError('Original hook differs at '+hex(target))
             if checked.get('auto_sun',True) and ctl.mem.read(0x43cc10,6)!=bytes.fromhex('83ec20538bd8'):
-                raise ValueError('Sun update already modified by another tool')
+                raise ValueError('Pickup update already modified by another tool')
             app=ctl.mem.u32(0x755e0c)
             board=ctl.mem.u32(app+0x868) if app else 0
             before=ctl.mem.read(board,0x5700) if board else None
@@ -145,7 +145,7 @@ def attach(ctl):
                          app=app,scene=ctl.mem.i32(app+0x920) if app else 0)
             for name,value in initial.items():struct.pack_into('<I',mailbox,layout['mailbox'][name],value)
             write(address,code);write(address+4096,bytes(mailbox))
-            stub=sun_stub(address+0xe00);write(address+0xe00,stub)
+            stub=pickup_stub(address+0xe00);write(address+0xe00,stub)
             protection=W.DWORD();check(k.VirtualProtectEx(ctl.handle,address,4096,0x20,C.byref(protection)))
             patches=[(target,old,b'\xe9'+struct.pack('<i',layout['labels'][label]-target-5)+b'\x90'*(len(old)-5)) for target,old,label in hooks]
             patches.append((0x43cc10,bytes.fromhex('83ec20538bd8'),b'\xe9'+struct.pack('<i',address+0xe00-0x43cc10-5)+b'\x90'))

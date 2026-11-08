@@ -36,8 +36,9 @@ class STARTUPINFO(C.Structure):
 class PROCESSINFO(C.Structure):
     _fields_=[('hProcess',W.HANDLE),('hThread',W.HANDLE),('pid',W.DWORD),('tid',W.DWORD)]
 
-def sun_stub(stub_address):
-    stub=bytearray.fromhex('9c60837858040f8247000000837858060f873d000000807838000f8533000000807850000f852900000083783c000f851f0000008b1083ba20090000030f85100000008bd0e826f2beff8b4c241ce8ede6beff619d83ec20538bd8e9b6dbbeff')
+def pickup_stub(stub_address):
+    # Coin types 1..6 are silver, gold, diamond and the three sun sizes.
+    stub=bytearray.fromhex('9c60837858010f8247000000837858060f873d000000807838000f8533000000807850000f852900000083783c000f851f0000008b1083ba20090000030f85100000008bd0e826f2beff8b4c241ce8ede6beff619d83ec20538bd8e9b6dbbeff')
     for pos,destination in [(70,0x43e270),(79,0x43d740),(92,0x43cc16)]:
         struct.pack_into('<i',stub,pos,destination-(stub_address+pos+4))
     return bytes(stub)
@@ -91,9 +92,9 @@ def launch(path,manifest,verify_only=False):
         write(address,code);write(assembled['data_va'],mailbox)
         if manifest.get('auto_sun',True):
             target=0x43cc10;expected=bytes.fromhex('83ec20538bd8');stub_address=address+0xe00
-            if read(target,6)!=expected:raise ValueError('Sun update signature differs')
+            if read(target,6)!=expected:raise ValueError('Pickup update signature differs')
             # Same native sound/collection sequence, recalculated for this process allocation.
-            write(stub_address,sun_stub(stub_address))
+            write(stub_address,pickup_stub(stub_address))
             write(target,b'\xe9'+struct.pack('<i',stub_address-target-5)+b'\x90',True)
         for target,expected,label in hooks:
             patch=b'\xe9'+struct.pack('<i',assembled['labels'][label]-target-5)+b'\x90'*(len(expected)-5)

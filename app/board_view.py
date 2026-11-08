@@ -42,7 +42,8 @@ def lawn_model(snapshot):
     for zombie in snapshot.get('zombies', []):
         if zombie.get('row') in zombies:
             zombies[zombie['row']] += 1
-    return dict(rows=rows, cells=cells, zombies=zombies)
+    graves = {(grave['row'], grave['col']) for grave in snapshot.get('graves', [])}
+    return dict(rows=rows, cells=cells, zombies=zombies, graves=graves)
 
 
 def zombie_row_position(zombie, rows):
@@ -125,9 +126,16 @@ class LawnCanvas(tk.Canvas):
                 tag = 'cell-%d-%d' % (row,col)
                 water = self.snapshot.get('background_type') in (2,3) and row in (3,4)
                 bg = '#e4f2f7' if water else ('#edf5e8' if (row+col)%2 else '#e2efda')
+                grave = (row,col) in model['graves']
+                if grave:bg = '#dce0df'
                 self.create_rectangle(x,y,x+cw,y+ch,fill=bg,outline='#ffffff',width=2,tags=tag)
                 plants = model['cells'][row,col]
-                if not plants:
+                if grave and not plants:
+                    size=self.fit_size('墓碑',cw-10,ch-6)
+                    label=self.create_text(x+cw/2,y+ch/2,text='墓碑',fill='#535d61',
+                                           font=('Microsoft YaHei UI',size,'bold'),tags=tag)
+                    plant_labels.append((row,self.bbox(label)))
+                elif not plants:
                     self.create_text(x+cw/2,y+ch/2,text='·',fill='#aebca7',tags=tag)
                 for index,plant in enumerate(plants):
                     glyph,color,_ = plant_style(plant.get('type'))
@@ -135,7 +143,7 @@ class LawnCanvas(tk.Canvas):
                     label=self.create_text(x+cw/2,y+(index+.5)*ch/len(plants),text=glyph,fill=color,
                                            font=('Microsoft YaHei UI',size,'bold'),tags=tag)
                     plant_labels.append((row,self.bbox(label)))
-                self.tag_bind(tag,'<Button-1>',lambda event,r=row,c=col,p=plants:self.inspect(r,c,p))
+                self.tag_bind(tag,'<Button-1>',lambda event,r=row,c=col,p=plants,g=grave:self.inspect(r,c,p,g))
         # Horizontal placement stays exact; stable visual offsets separate labels.
         zombies=self.snapshot.get('zombies', [])
         self.zombie_offsets=separate_zombies(zombies,self.zombie_offsets)
@@ -187,7 +195,8 @@ class LawnCanvas(tk.Canvas):
             zombie.get('name',zombie.get('type')),zombie.get('row'),zombie.get('x',0),zombie.get('y',0) or 0,
             zombie.get('hp','?'),zombie.get('helmet_hp',0),zombie.get('shield_hp',0),' · 正在啃咬' if zombie.get('eating') else ''))
 
-    def inspect(self, row, col, plants):
+    def inspect(self, row, col, plants, grave=False):
         labels = ['%s（HP %s/%s%s）' % (plant_style(p.get('type'))[2],p.get('hp','?'),p.get('max_hp','?'),
                   '，睡眠' if p.get('sleeping') else '') for p in plants]
+        if grave:labels.insert(0,'墓碑（可种墓碑吞噬者）')
         self.detail.set('第 %d 行 · 第 %d 列：%s' % (row,col,'；'.join(labels) if labels else '空地'))

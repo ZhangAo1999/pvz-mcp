@@ -41,7 +41,7 @@ def caption_lines(text,measure,width,max_lines=2):
 def commentary_key(status):
     return [status.get('session_id'),status.get('bridge',{}).get('epoch')]
 
-def set_commentary(params,status):
+def commentary_text(params):
     if not any(key in params for key in ('plan','action')):raise ValueError('Provide plan or action')
     values={}
     for name,limit in [('plan',96),('action',160)]:
@@ -50,9 +50,15 @@ def set_commentary(params,status):
             if not isinstance(text,str) or len(text)>limit:raise ValueError('%s must be text with at most %d characters'%(name,limit))
             if any(ord(c)<32 and not c.isspace() for c in text):raise ValueError('Control characters are not supported')
             values[name]=' '.join(text.split())
+    return values
+
+def set_commentary(params,status):
+    values=commentary_text(params)
     key=commentary_key(status);tick=status.get('bridge',{}).get('total_updates')
+    scope='seed_selection' if status.get('presentation',{}).get('phase')=='seed_selection' else None
     note=read_json(RUNTIME/'commentary.json')
-    if note.get('key')!=key or note.get('decision_tick')!=tick:note={}
+    if note.get('key')!=key or note.get('decision_tick')!=tick or note.get('scope')!=scope:note={}
+    if scope:note['scope']=scope
     note.update(values,key=key,decision_tick=tick,time=time.time())
     note['display_updated']=True
     try:write_json(RUNTIME/'commentary.json',note,retry_timeout=.15)
@@ -72,6 +78,11 @@ def optional(label,function,*args,**kwargs):
     """Display failures must never turn a successful game action into a failure."""
     try:return function(*args,**kwargs)
     except OSError as ex:warn(label,ex)
+
+def clear_scene():
+    for name in ('commentary.json','action.json'):
+        path=RUNTIME/name
+        if path.exists():write_json(path,{})
 
 def read_text_shared(file):
     """Allow Windows atomic replacement while this reader holds the old file."""
@@ -183,8 +194,8 @@ def annotate(method,result,session_id=None):
         names={0:'豌豆射手',1:'向日葵',2:'樱桃炸弹',3:'坚果'}
         text='种植%s · 第%d行第%d列'%(names.get(p['type'],p.get('name','植物')),p['row'],p['col'])
     elif method=='collect' and result.get('collected'):text='领取铲子奖励' if result.get('pickup_type')==9 else '拾取物品'
-    elif method=='start_game':text='开始关卡'
-    elif method=='select_seeds':text='选择卡组，开始游戏'
+    elif method=='start_game' and result.get('started'):text='开始关卡'
+    elif method=='select_seeds' and result.get('selected_seeds'):text='选择卡组，开始游戏'
     elif method=='pause':text='暂停推进'
     if text:
         old.update(text=text,time=now,session_id=session_id)
@@ -230,7 +241,10 @@ def progress(status):
     interval,source=base_timing(status.get('session_id'))
     speed=mb.get('speed',cfg['speed'])
     native_pause=scene.get('game_pause_flag',False)
-    if not attached or scene.get('code')!=3:phase=scene.get('name','waiting')
+    if scene.get('code')==2 and native_pause:phase='native_pause'
+    elif status.get('interaction',{}).get('phase')=='seed_selection':
+        phase='seed_selection'
+    elif not attached or scene.get('code')!=3:phase=scene.get('name','waiting')
     elif native_pause:phase='native_pause'
     elif remaining:phase='advancing'
     elif mb.get('paused',1):phase='decision'
@@ -279,7 +293,7 @@ class HudClock:
         elif phase=='running':title='持续运行 · %d 倍速'%p['speed'];color='#ffd174'
         elif phase=='native_pause':title='游戏菜单暂停 · 已用时 '+clock;color='#c5b6ff'
         else:
-            title={'award':'本关已完成 · 领奖中','level_preparation':'关卡准备中',
+            title={'award':'本关已完成 · 领奖中','level_preparation':'关卡准备中','seed_selection':'AI 选卡中',
                 'main_menu':'游戏主菜单','zombies_won':'本关结束','title_or_loading':'游戏加载中'}.get(phase,'等待游戏')
             color='#a8c6e8'
         note=read_json(RUNTIME/'action.json')
@@ -292,9 +306,12 @@ class HudClock:
         else:secondary='当前倍速 %d× · 倍速可在观战设置中调整'%p['speed']
         commentary=read_json(RUNTIME/'commentary.json')
         if commentary.get('key')!=commentary_key(status):commentary={}
-        if self.caption_key!=key:
-            self.caption_key=key;self.caption_note={};self.caption_since=now
-        allowed=phase in ('decision','advancing','running','native_pause','award')
+        selection=phase=='seed_selection'
+        if selection!=(commentary.get('scope')=='seed_selection'):commentary={}
+        caption_key=key+(selection,)
+        if self.caption_key!=caption_key:
+            self.caption_key=caption_key;self.caption_note={};self.caption_since=now
+        allowed=selection or phase in ('decision','advancing','running','native_pause','award')
         if not allowed:self.caption_note={}
         elif commentary:
             text=(commentary.get('plan',''),commentary.get('action',''))
@@ -306,7 +323,6 @@ class HudClock:
                 self.caption_note=dict(commentary);self.caption_since=now
         commentary=self.caption_note
         published=bool(commentary.get('plan') or commentary.get('action'))
-        this_decision=published and commentary.get('decision_tick')==mb.get('total_updates')
         p['presentation_state']=phase
         plan=None;actual=None
         if phase=='decision':
@@ -316,7 +332,7 @@ class HudClock:
         if show:
             plan=commentary.get('plan') or '按已确定的方案执行。'
             actual=commentary.get('action')
-            if not actual:
+            if not actual and not selection:
                 actual=(action if note.get('session_id')==status.get('session_id') and
                     note.get('time',0)>=commentary.get('time',0) else '等待执行本轮操作。')
         p['commentary_label']='最近操作说明'
